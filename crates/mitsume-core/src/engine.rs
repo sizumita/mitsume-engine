@@ -662,16 +662,17 @@ impl Conversion {
         whole
     }
 
-    /// The `signs` of what `span` can be spelled as, the best first, up to Unicode Emoji `newest` (none where the span
-    /// has no reading of its own). A keyword is as likely as its spelling is for the model, and its signs share that,
-    /// the nth 1/n as much as the first: so the first sign of one comes before the nth of another that is up to n times
-    /// as likely.
+    /// The `signs` of what `span` can be spelled as and is read as (`Keywords::is_read_as`: not those of 上 for かみ),
+    /// the best first, up to Unicode Emoji `newest` (none where the span has no reading of its own). A keyword is as
+    /// likely as its spelling is for the model, and its signs share that, the nth 1/n as much as the first: so the first
+    /// sign of one comes before the nth of another that is up to n times as likely.
     fn signs(&self, span: &Span, newest: signs::Version) -> Vec<&'static str> {
         let Some(reading) = self.whole_reading(span.range.start, span.range.end) else { return Vec::new() };
         if newest == signs::Version::NONE {
             return Vec::new();
         }
         let mut keywords = self.keywords(span, &self.phi);
+        keywords.retain(|(keyword, _, _)| keyword.is_read_as(&reading));
         // (in kana, whatever its words are, it is what was typed)
         let kana = Keywords::all().then(&signs::normalized(&reading));
         let is_sure = |&(keyword, _, is_word): &(Keywords, f32, bool)| is_word || Some(keyword) == kana;
@@ -4227,13 +4228,37 @@ mod tests {
     }
 
     #[test]
+    fn a_word_names_a_sign_only_as_it_is_read() {
+        let words: &[(&str, &[(&str, i32)])] = &[
+            ("うえ", &[("上", 1000)]), ("かみ", &[("上", 1000), ("紙", 1000), ("髪", 1000)]), ("じょう", &[("上", 1000)]),
+            ("きた", &[("北", 1000)]), ("ほく", &[("北", 1000)]), ("しょう", &[("生", 1000)]), ("めい", &[("命", 1000)]),
+        ];
+        let mut engine = engine_over(words, EngineConfig::default()).unwrap();
+        let mut signs = |reading: &str| -> Vec<String> {
+            offered_by(&mut engine, reading, 0).into_iter().filter(|c| c.sign).map(|c| c.text).collect()
+        };
+        let up = "⬆️".to_string();
+        assert!(signs("うえ").contains(&up) && signs("じょう").is_empty());
+        // かみ is 紙 and 髪, and 上 too, but its signs are read うえ.
+        let kami = signs("かみ");
+        assert!(kami.contains(&"📜".into()) && kami.contains(&"💇".into()) && !kami.contains(&up), "{kami:?}");
+        // ⬆️ is read きた as 北, but not ほく.
+        assert_eq!((signs("きた"), signs("ほく")), (vec![up], vec![]));
+        // Nor do words side by side spell it otherwise (生命 is read せいめい).
+        assert!(signs("しょうめい").is_empty());
+        // What the lattice spells otherwise than the dictionary has it (- for ー) is read as Mozc reads its sign.
+        assert!(signs("ー").contains(&"➖".into()));
+    }
+
+    #[test]
     fn unlikely_words_side_by_side_are_no_keyword() {
         let words: &[(&str, &[(&str, i32)])] = &[
-            ("しょう", &[("生", 1000)]), ("めい", &[("命", 1000)]), ("しょうめい", &[("証明", 1000)]), ("せいめい", &[("生命", 1000)]),
+            ("せい", &[("生", 1000)]), ("めい", &[("命", 1000)]), ("せいめい", &[("声明", 1000)]), ("ひこうき", &[("飛行機", 1000)]),
             ("ひだりむき", &[("左向", 1000)]), ("みぎむき", &[("右向", 1000)]), ("やじるし", &[("矢印", 1000)]),
         ];
         let mut engine = engine_over(words, EngineConfig::default()).unwrap();
         let dna: Vec<&str> = signs::signs("生命", signs::Version::ALL).collect();
+        let planes: Vec<&str> = signs::signs("飛行機", signs::Version::ALL).collect();
         // The signs of `reading` when the best path of those that spell `text` scores `below` less than the best of all.
         let mut signs = |reading: &str, text: &str, below: f32, bonus: f32| -> Vec<&str> {
             let mut conversion = engine.open("", reading, 5).unwrap();
@@ -4255,12 +4280,12 @@ mod tests {
             let span = Span { range: 0..length, first: &zeros, last: &zeros, allowed: &|_| true, words: conversion.words() };
             conversion.signs(&span, signs::Version::ALL)
         };
-        assert_eq!(signs("しょうめい", "生命", 7.0, 0.0), dna);
-        assert!(signs("しょうめい", "生命", 9.0, 0.0).is_empty());
-        assert_eq!(signs("しょうめい", "生命", 7.0, 5.0), dna, "what the user writes does not say what it can be");
+        assert_eq!(signs("せいめい", "生命", 7.0, 0.0), dna);
+        assert!(signs("せいめい", "生命", 9.0, 0.0).is_empty());
+        assert_eq!(signs("せいめい", "生命", 7.0, 5.0), dna, "what the user writes does not say what it can be");
         assert!(!signs("ひだりむきやじるしみぎむきやじるし", "左向矢印右向矢印", 16.0, 0.0).is_empty(), "a long one has more to lose by");
         assert!(signs("ひだりむきやじるしみぎむきやじるし", "左向矢印右向矢印", 18.0, 0.0).is_empty());
-        assert_eq!(signs("せいめい", "生命", 30.0, 0.0), dna, "a word of its own, however unlikely");
+        assert_eq!(signs("ひこうき", "飛行機", 30.0, 0.0), planes, "a word of its own, however unlikely");
         // Kana is what was typed, whatever its words are.
         assert!(!signs("にこにこ", "にこにこ", 30.0, 0.0).is_empty());
     }
@@ -4282,9 +4307,9 @@ mod tests {
 
     #[test]
     fn a_chosen_sign_stays_among_the_candidates() {
-        let words: &[(&str, &[(&str, i32)])] = &[("しょう", &[("生", 1000)]), ("めい", &[("命", 1000)]), ("しょうめい", &[("証明", 1000)])];
+        let words: &[(&str, &[(&str, i32)])] = &[("せい", &[("生", 1000)]), ("めい", &[("命", 1000)]), ("せいめい", &[("声明", 1000)])];
         let mut engine = engine_over(words, EngineConfig::default()).unwrap();
-        let mut conversion = engine.open("", "しょうめい", 5).unwrap();
+        let mut conversion = engine.open("", "せいめい", 5).unwrap();
         conversion.split(0).unwrap();
         let last = conversion.segments().len() - 1;
         let offered = engine.span_candidates(&mut conversion, 0, last, 0).unwrap();

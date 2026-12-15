@@ -1,8 +1,10 @@
-//! Builds the table of emoji and other signs by their Japanese keywords (mitsume-core's `signs`) from Unicode CLDR.
+//! Builds the table of emoji and other signs by their Japanese keywords (mitsume-core's `signs`) from Unicode CLDR, and
+//! the readings of the keywords from Mozc.
 //!
 //!     cargo run --release --bin mitsume-signs -- --annotations <cldr>/common/annotations/ja.xml \
 //!         --derived <cldr>/common/annotationsDerived/ja.xml --emoji-test emoji-test.txt \
-//!         --out-dir crates/mitsume-core/data [--probe 寿司 矢印 ...]
+//!         --mozc-emoji <mozc>/src/data/emoji/emoji_data.tsv --mozc-symbols <mozc>/src/data/symbol/symbol.tsv \
+//!         --dictionary lexicon.dict --out-dir crates/mitsume-core/data [--probe 寿司 矢印 ...]
 //!
 //! - `--annotations` has a name and keywords for each sign. Its signs are all taken, but for the parts of emoji by
 //!   themselves (the skin tones and the kinds of hair, `component` in emoji-test.txt).
@@ -11,6 +13,8 @@
 //! - `--emoji-test` is Unicode's (https://unicode.org/Public/<version>/emoji/emoji-test.txt): which emoji there are, how
 //!   they are written (with U+FE0F or without it, but `PLAIN_GLYPHS` always with it), and which version of Unicode
 //!   Emoji added each.
+//! - `--mozc-emoji` and `--mozc-symbols` are Mozc's: what one reads each sign as (⬆️ うえ, うえやじるし, きた, やじるし).
+//! - `--dictionary` is the dictionary the engine reads (`lexicon.dict`): which keywords it has under which readings.
 //!
 //! The keywords are the names and the keywords, written as `signs::normalized` has them, but for those nobody types: what
 //! CLDR puts together with a colon or a parenthesis to tell signs apart (家族: 男性、女の子). Instead of these,
@@ -25,16 +29,24 @@
 //! (ハート: 赤いハート before 大きくなるハート); and then in CLDR's order. In both, the woman and the man of a person with the
 //! same keyword are the last.
 //!
-//! Writes `signs.tsv` (keyword, tab, signs separated by spaces) sorted by keyword, and `emoji_versions.tsv`
-//! (version, tab, emoji). A line that is not understood, and an emoji without a name, is an error.
+//! A keyword's readings are all that Mozc reads its signs as, but the keyword itself, if the dictionary has it under one of
+//! them: 上 has うえ (and きた, やじるし, さんかく, ... of ⬆️ and ▲), and not かみ or じょう, which the dictionary also has 上
+//! under but Mozc reads none of its signs as. A keyword the dictionary has under none of them has no readings, and the
+//! engine takes it from whatever the lattice spells it from; all of them are kept, as the lattice also spells some
+//! keywords otherwise than the dictionary does (- from ー).
+//!
+//! Writes `signs.tsv` (keyword, tab, signs separated by spaces, and if it has readings, tab, its readings separated by
+//! spaces) sorted by keyword, and `emoji_versions.tsv` (version, tab, emoji). A line that is not understood, and an emoji
+//! without a name, is an error.
 //!
 //! --probe prints the rows of these keywords.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use mitsume_core::signs::normalized;
+use mitsume_core::signs::{normalized, normalized_reading};
+use mitsume_core::Dictionary;
 
 const EMOJI_STYLE: char = '\u{FE0F}';
 const JOINER: &str = "\u{200D}";
@@ -299,33 +311,89 @@ fn signs(emoji: &Emoji, annotations: Vec<(String, Annotation)>, derived: Vec<(St
     Ok(signs)
 }
 
+/// What Mozc reads each sign (`plain`) as, `normalized_reading`: from its emoji_data.tsv (code points, the emoji, its readings
+/// separated by spaces, ...) and its symbol.tsv (a header, then a kind, the sign, its readings, ...), in which a line of
+/// `#`, after tabs or not, is a comment.
+fn mozc_readings(emoji_data: &str, symbols: &str) -> Result<HashMap<String, BTreeSet<String>>, String> {
+    let mut readings: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for (file, text, header) in [("emoji_data.tsv", emoji_data, None), ("symbol.tsv", symbols, Some("POS\tCHAR\t"))] {
+        let mut lines = text.lines().enumerate()
+            .filter(|(_, line)| !line.trim().is_empty() && !line.trim_start_matches('\t').starts_with('#'));
+        if let Some(header) = header {
+            lines.next().filter(|(_, line)| line.starts_with(header)).ok_or_else(|| format!("{file} has no header"))?;
+        }
+        let mut any = false;
+        for (index, line) in lines {
+            let mut fields = line.split('\t').skip(1);
+            let (Some(sign), Some(read)) = (fields.next().filter(|sign| !sign.is_empty()), fields.next()) else {
+                return Err(format!("{file}'s line {}: no sign and readings", index + 1));
+            };
+            readings.entry(plain(sign)).or_default().extend(read.split_whitespace().map(normalized_reading));
+            any = true;
+        }
+        if !any {
+            return Err(format!("{file} has no signs"));
+        }
+    }
+    Ok(readings)
+}
+
+/// `table` with each keyword's readings: what `mozc` reads its signs as, but the keyword itself, if one of these is one
+/// that `spelled(reading, keyword)` (the dictionary has the keyword under it).
+fn with_readings(table: &str, mozc: &HashMap<String, BTreeSet<String>>, spelled: impl Fn(&str, &str) -> bool) -> String {
+    let mut out = String::with_capacity(table.len());
+    for line in table.lines() {
+        let (keyword, signs) = line.split_once('\t').expect("a line of `table`");
+        let readings: BTreeSet<&str> = signs.split(' ').filter_map(|sign| mozc.get(&plain(sign))).flatten()
+            .map(String::as_str).filter(|&reading| reading != keyword).collect();
+        out.push_str(line);
+        if readings.iter().any(|reading| spelled(reading, keyword)) {
+            out.push('\t');
+            out.push_str(&readings.into_iter().collect::<Vec<_>>().join(" "));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
     args.iter().position(|a| a == name).and_then(|at| args.get(at + 1).cloned())
 }
 
 fn run() -> Result<(), String> {
-    let (Some(first), Some(derived), Some(unicode), Some(out)) =
-        (arg("--annotations"), arg("--derived"), arg("--emoji-test"), arg("--out-dir")) else {
-        return Err("usage: mitsume-signs --annotations FILE --derived FILE --emoji-test FILE --out-dir DIR [--probe KEYWORD ...]".into());
+    let (Some(first), Some(derived), Some(unicode), Some(mozc_emoji), Some(mozc_symbols), Some(dictionary), Some(out)) =
+        (arg("--annotations"), arg("--derived"), arg("--emoji-test"), arg("--mozc-emoji"), arg("--mozc-symbols"),
+         arg("--dictionary"), arg("--out-dir")) else {
+        return Err("usage: mitsume-signs --annotations FILE --derived FILE --emoji-test FILE --mozc-emoji FILE \
+                    --mozc-symbols FILE --dictionary FILE --out-dir DIR [--probe KEYWORD ...]".into());
     };
     let read = |path: &str| std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"));
     let emoji = Emoji::parse(&read(&unicode)?)?;
     let signs = signs(&emoji, annotations(&first, &read(&first)?)?, annotations(&derived, &read(&derived)?)?)?;
-    let table = table(&emoji, &signs)?;
+    let mozc = mozc_readings(&read(&mozc_emoji)?, &read(&mozc_symbols)?)?;
+    let dictionary = Dictionary::open(Path::new(&dictionary)).map_err(|e| e.to_string())?;
+    let spelled = |reading: &str, keyword: &str| dictionary.lookup(reading).is_some_and(|i| {
+        dictionary.mozc(i).chain(dictionary.sudachi(i)).any(|(surface, _)| normalized(surface) == keyword)
+    });
+    let table = with_readings(&table(&emoji, &signs)?, &mozc, spelled);
     for (name, text) in [("signs.tsv", &table), ("emoji_versions.tsv", &emoji.versions_table())] {
         let path = PathBuf::from(&out).join(name);
         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
     }
+    let rows: Vec<Vec<&str>> = table.lines().map(|line| line.split('\t').collect()).collect();
     println!("{}", serde_json::json!({
-        "out": out, "signs": signs.len(), "emoji": emoji.order.len(), "keywords": table.lines().count(),
-        "pairs": table.split([' ', '\n']).count() - 1,
+        "out": out, "signs": signs.len(), "emoji": emoji.order.len(), "keywords": rows.len(),
+        "pairs": rows.iter().map(|row| row[1].split(' ').count()).sum::<usize>(),
+        "read": rows.iter().filter(|row| row.len() > 2).count(),
     }));
     let args: Vec<String> = std::env::args().collect();
     if let Some(at) = args.iter().position(|a| a == "--probe") {
         for keyword in &args[at + 1..] {
-            let signs = table.lines().find_map(|line| line.strip_prefix(&format!("{}\t", normalized(keyword))));
-            println!("{}", serde_json::json!({ "probe": keyword, "signs": signs }));
+            let row = rows.iter().find(|row| row[0] == normalized(keyword));
+            println!("{}", serde_json::json!({
+                "probe": keyword, "signs": row.map(|row| row[1]), "readings": row.and_then(|row| row.get(2)),
+            }));
         }
     }
     Ok(())
@@ -464,6 +532,46 @@ mod tests {
         assert_eq!(rows["はーとに矢"], "💘");
         assert_eq!(rows["お願い"], "🙇 🙏 🥰 🙇‍♀️", "the woman last, though CLDR has 🥰 later");
         assert_eq!(rows["こっく"], "🧑‍🍳 🥰 👩‍🍳", "also where only the person has the name");
+    }
+
+    const MOZC_EMOJI: &str = "# 1) unicode code point\n\
+        2B06 FE0F\t⬆️\t うえ うえやじるし きた やじるし\t\t絵文字\t上 上矢印 北 矢印\tE0.6\n\
+        1F4DC\t📜\tかみ しょるい スクロール\t\tスクロール\tスクロール 紙\tE0.6\n\
+        1F363\t🍣\t\t\t寿司\t寿司\tE0.6\n";
+    const MOZC_SYMBOLS: &str = "POS\tCHAR\tReading (space separated)\tdescription\n\
+        記号\t↑\tやじるし うえや ・ うえ\t矢印\t\tGENERAL\n\
+        # a comment\n\
+        \t\t\t\t\t\t\t# 〜 U+301C defined at above\n\
+        記号\t▲\tさんかく ずけい\t黒三角\t\tGENERAL\n\
+        記号\t↑\tＵＰ\t矢印\t\tGENERAL\n";
+
+    #[test]
+    fn a_keyword_is_read_as_mozc_reads_its_signs() {
+        let mozc = mozc_readings(MOZC_EMOJI, MOZC_SYMBOLS).unwrap();
+        let of = |sign: &str| mozc.get(sign).map(|readings| readings.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(of("⬆"), Some(vec!["うえ", "うえやじるし", "きた", "やじるし"]), "without U+FE0F");
+        assert_eq!(of("📜"), Some(vec!["かみ", "しょるい", "すくろーる"]), "as `normalized`");
+        assert_eq!((of("↑"), of("🍣")), (Some(vec!["up", "うえ", "うえや", "やじるし", "・"]), Some(vec![])), "of each line");
+        // (the dictionary: 上 under うえ, かみ and じょう, 北 under きた and ほく, 紙 under かみ and し, 矢印 under やじるし)
+        let dictionary = [("うえ", "上"), ("かみ", "上"), ("じょう", "上"), ("きた", "北"), ("ほく", "北"), ("かみ", "紙"),
+                          ("し", "紙"), ("やじるし", "矢印")];
+        let spelled = |reading: &str, keyword: &str| dictionary.contains(&(reading, keyword));
+        let table = "やじるし\t↑\nゆーぴー\t↑\n上\t⬆️ ↑ ▲\n北\t⬆️\n寿司\t🍣\n矢印\t⬆️ ↑\n紙\t📜\n";
+        // (all that its signs are read as: the lattice may spell it from them otherwise than the dictionary does)
+        assert_eq!(with_readings(table, &mozc, spelled), "やじるし\t↑\nゆーぴー\t↑\n\
+            上\t⬆️ ↑ ▲\tup うえ うえや うえやじるし きた さんかく ずけい やじるし ・\n北\t⬆️\tうえ うえやじるし きた やじるし\n\
+            寿司\t🍣\n矢印\t⬆️ ↑\tup うえ うえや うえやじるし きた やじるし ・\n紙\t📜\tかみ しょるい すくろーる\n");
+    }
+
+    #[test]
+    fn what_mozc_has_not_as_expected_is_an_error() {
+        for (emoji, symbols) in [
+            ("", MOZC_SYMBOLS), ("# only a comment\n", MOZC_SYMBOLS), ("2B06 FE0F\t⬆️\n", MOZC_SYMBOLS),
+            ("2B06 FE0F\t\tうえ\n", MOZC_SYMBOLS), (MOZC_EMOJI, ""), (MOZC_EMOJI, "記号\t↑\tやじるし\n"),
+            (MOZC_EMOJI, "POS\tCHAR\tReading\n"),
+        ] {
+            assert!(mozc_readings(emoji, symbols).is_err(), "{emoji:?} {symbols:?}");
+        }
     }
 
     #[test]

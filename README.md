@@ -125,4 +125,4 @@ Licensed under the [Apache License, Version 2.0](LICENSE).
 
 `crates/mitsume-core/data/single_kanji.tsv`, which is compiled into the engine, is from Mozc and under its BSD 3-Clause license: reproduce [its notice](crates/mitsume-core/data/single_kanji.LICENSE) with any binary you distribute.
 
-`crates/mitsume-core/data/signs.tsv` and `emoji_versions.tsv`, also compiled in, are made from the Japanese annotations of Unicode CLDR and Unicode's list of emoji, under the Unicode License v3: reproduce [their notice](crates/mitsume-core/data/signs.LICENSE) as well.
+`crates/mitsume-core/data/signs.tsv` and `emoji_versions.tsv`, also compiled in, are made from the Japanese annotations of Unicode CLDR and Unicode's list of emoji, under the Unicode License v3, and from Mozc's readings of emoji and symbols, under its BSD 3-Clause license: reproduce [their notices](crates/mitsume-core/data/signs.LICENSE) as well.
