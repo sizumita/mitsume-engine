@@ -22,6 +22,7 @@
    - **Tier 1 (Forward DAG-CharLM)**: Scores the entire pruned DAG in a single KV-cached Transformer pass with log-marginal soft-bias attention and incremental live-typing DAG-prefix KV reuse.
    - **Tier 2 (Reverse DAG-CharLM)**: Conditionally evaluates right-to-left character log-probabilities when Tier-1 posterior margin is uncertain, fused via exact additive Semi-Markov CRF dynamic programming over the pruned DAG.
    - **Tier 3 (Exact Prefix-Trie Verification)**: Resolves remaining close top-K ties using exact causal Prefix-Trie forward/reverse CharLM passes (with lossless reuse of exact-ancestor DAG KV states).
+   - **Characters outside the CharLM vocabulary**: The CharLMs read every such character (a rare kanji, a symbol, an emoji) as `<unk>`, whose probability is that of all of them together. Every tier charges each `<unk>` it scores in a candidate 8 nats more ($-\log P(c \mid \texttt{<unk>})$), so a rare character is no likelier for being one the LMs cannot read (じょうげ stays 上下 rather than ↕, かみなり 雷 rather than 靁).
 5. **$O(1)$ Sliding Prefix-Window Promotion (`prefix_window`)**
    - During long-sentence live typing, promotes settled high-marginal leading clauses into the cached left context so per-keystroke latency stays bounded regardless of sentence length.
 

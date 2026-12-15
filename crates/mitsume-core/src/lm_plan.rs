@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 
 use crate::engine::{Backend, Candidate, Conversion, Engine};
 use crate::error::Result;
-use crate::features::{Vocab, BOS, EOS, PAD, SEP};
+use crate::features::{Vocab, BOS, EOS, PAD, SEP, UNK};
 
 /// Lightweight view of one pruned-DAG edge passed to the CharLM planner.
 #[derive(Debug, Clone)]
@@ -62,6 +62,32 @@ impl DagPotentials {
             }
         }
     }
+}
+
+/// What a character outside the CharLMs' vocabulary costs on top of `<unk>`'s log-probability, in nats:
+/// `-log P(c | <unk>)`.
+///
+/// The CharLMs read and predict every such character as `<unk>`, whose probability is that of all of them together
+/// (any rare kanji, symbol or emoji). Scored as `<unk>`, 靁 or ↕ by itself was likelier than 雷 or 上下 (-11.8 against
+/// -17.7 for medium's forward LM), so the rerank turned かみなり into 靁 and じょうげ into ↕ where the pruner had the
+/// word: 230 of the 1,043 readings with such a word and one without, where the pruner alone had 29. Each `<unk>` an
+/// LM predicts for a candidate is charged this much more, the share of one rare character in `<unk>`'s probability.
+/// At 8, 18 are left (mostly the radicals 宀 and 囗 for their names, the rare character being the word), the pruner's
+/// rare words the rerank gives up go from 19 to 29 (壟断 and 馬謖 among them: the one character the LM cannot read
+/// is the word), and AJIMEE's 200 sentences are converted the same (medium 95.0%, nano 90.0%; none has such a
+/// character). Nano, whose LM has the same vocabulary, goes from 252 to 20. At 10 the radicals go too.
+const UNKNOWN_CHAR_COST: f32 = 8.0;
+
+/// Charges each of `log_probs` whose target (`targets`, the same length) is `<unk>` `UNKNOWN_CHAR_COST`.
+fn charge_unknown(log_probs: &mut [f32], targets: &[i32]) {
+    for (lp, _) in log_probs.iter_mut().zip(targets).filter(|(_, &target)| target == UNK as i32) {
+        *lp -= UNKNOWN_CHAR_COST;
+    }
+}
+
+/// What `charge_unknown` charges the characters of `text` that the CharLMs read as `<unk>`.
+fn unknown_cost(vocab: &Vocab, text: &str) -> f32 {
+    text.chars().filter(|&c| vocab.id(c) == UNK).count() as f32 * UNKNOWN_CHAR_COST
 }
 
 /// 3-Tier bidirectional CharLM fusion parameters (identical defaults across MLX and ggml).
@@ -1194,7 +1220,9 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
     let fgathered = if fplan.dag_toks.is_empty() {
         Vec::new()
     } else {
-        lm.eval_dag_forward(&fplan).map_err(crate::Error::Backend)?
+        let mut gathered = lm.eval_dag_forward(&fplan).map_err(crate::Error::Backend)?;
+        charge_unknown(&mut gathered, &fplan.q_toks);
+        gathered
     };
     let mut sub_pot = if fplan.dag_toks.is_empty() {
         DagPotentials::empty(active_edges.len())
@@ -1339,8 +1367,12 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
 
         let tef = Instant::now();
         let ef_plan = ExactForwardPlan::build(vocab, t3_ctx, lm.max_context(), &texts);
-        let fwd_lp = lm.eval_exact_forward(&ef_plan).map_err(crate::Error::Backend)?;
+        let mut fwd_lp = lm.eval_exact_forward(&ef_plan).map_err(crate::Error::Backend)?;
         *fwd_time += tef.elapsed();
+        let unknown: Vec<f32> = texts.iter().map(|text| unknown_cost(vocab, text)).collect();
+        for (lp, cost) in fwd_lp.iter_mut().zip(&unknown) {
+            *lp -= cost;
+        }
 
         let mut rev_out = vec![0.0f32; n];
         let mut rev_ctx = vec![0.0f32; n];
@@ -1349,7 +1381,7 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             let er_plan = ExactReversePlan::build(vocab, t3_ctx, lm.rev_max_context(), lm.rev_bos(), &texts);
             if er_plan.seq_len > 0 {
                 let (ro, rc) = lm.eval_exact_reverse(&er_plan).map_err(crate::Error::Backend)?;
-                rev_out = ro;
+                rev_out = ro.iter().zip(&unknown).map(|(lp, cost)| lp - cost).collect();
                 rev_ctx = rc;
             }
             *rev_time += ter.elapsed();
@@ -1411,7 +1443,8 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             let rpot = if rplan.toks.len() <= 1 {
                 DagPotentials::empty(active_edges.len())
             } else {
-                let rgathered = lm.eval_dag_reverse(&rplan).map_err(crate::Error::Backend)?;
+                let mut rgathered = lm.eval_dag_reverse(&rplan).map_err(crate::Error::Backend)?;
+                charge_unknown(&mut rgathered, &rplan.q_toks);
                 rplan.reduce(&rgathered)
             };
             rev_time += tr.elapsed();
@@ -1442,7 +1475,8 @@ pub fn run_three_tier<B: Backend, L: LmBackend>(
             let rpot = if rplan.toks.len() <= 1 {
                 DagPotentials::empty(active_edges.len())
             } else {
-                let rgathered = lm.eval_dag_reverse(&rplan).map_err(crate::Error::Backend)?;
+                let mut rgathered = lm.eval_dag_reverse(&rplan).map_err(crate::Error::Backend)?;
+                charge_unknown(&mut rgathered, &rplan.q_toks);
                 rplan.reduce(&rgathered)
             };
             rev_time += tr.elapsed();
@@ -1571,6 +1605,68 @@ mod tests {
                 let spelled: String = segments.iter().map(|s| conversion.text(&s.edges)).collect();
                 assert_eq!(spelled, candidate.text, "limit {limit}, candidate {i}");
             }
+        }
+    }
+
+    /// Like the real CharLMs, one that gives `<unk>` (any character outside its vocabulary) more than a character it
+    /// knows: by itself, ↕ (one `<unk>`) is likelier than 上下 (two characters).
+    struct UnknownLikingLm;
+
+    impl UnknownLikingLm {
+        fn log_prob(next: i32) -> f32 {
+            match next as u32 {
+                UNK => -11.8,
+                EOS => 0.0,
+                _ => -9.0,
+            }
+        }
+    }
+
+    impl LmBackend for UnknownLikingLm {
+        fn max_context(&self) -> usize {
+            120
+        }
+        fn rev_max_context(&self) -> usize {
+            0
+        }
+        fn rev_bos(&self) -> i32 {
+            0
+        }
+        fn has_reverse(&self) -> bool {
+            false
+        }
+        fn eval_dag_forward(&mut self, plan: &ForwardDagPlan) -> std::result::Result<Vec<f32>, String> {
+            Ok(plan.q_toks.iter().map(|&next| Self::log_prob(next)).collect())
+        }
+        fn eval_dag_reverse(&mut self, _plan: &ReverseDagPlan) -> std::result::Result<Vec<f32>, String> {
+            unreachable!()
+        }
+        fn eval_exact_forward(&mut self, plan: &ExactForwardPlan) -> std::result::Result<Vec<f32>, String> {
+            Ok(plan.targets.chunks(plan.max_c).zip(plan.keep.chunks(plan.max_c))
+                .map(|(targets, keep)| targets.iter().zip(keep).map(|(&t, &k)| k * Self::log_prob(t)).sum())
+                .collect())
+        }
+        fn eval_exact_reverse(&mut self, _plan: &ExactReversePlan) -> std::result::Result<(Vec<f32>, Vec<f32>), String> {
+            unreachable!()
+        }
+    }
+
+    /// A character the LM cannot read wins nothing by it: じょうげ stays 上下, as the pruner has it, with ↕ (outside the
+    /// LM's vocabulary, so `<unk>` to it) still among the candidates.
+    #[test]
+    fn a_character_outside_the_lm_vocabulary_is_no_likelier_for_it() {
+        let entries: &[(&str, &[(&str, i32)])] = &[("じょうげ", &[("上下", 4206), ("↕", 22000)])];
+        let vocab = || Vocab::from_chars(&"じょうげ上下".chars().map(String::from).collect::<Vec<_>>());
+        assert_eq!(vocab().id('↕'), UNK);
+        let lexicon = Lexicon::new(Dictionary::from_bytes(for_tests(entries)).unwrap());
+        let mut engine = Engine::new(lexicon, vocab(), FakePruner, EngineConfig::default()).unwrap();
+        for reading in ["じょうげ", "じょうげじょうげ"] {
+            let mut conversion = engine.open("", reading, 20).unwrap();
+            let fused = run_three_tier(&engine, &mut conversion, "", 20, ThreeTierConfig::default(),
+                                       &mut ForwardDagCache::default(), &mut UnknownLikingLm).unwrap();
+            let texts: Vec<&str> = fused.candidates.iter().map(|c| c.text.as_str()).collect();
+            assert_eq!(texts[0], "上下".repeat(reading.chars().count() / 4), "{texts:?}");
+            assert!(texts.iter().any(|t| t.contains('↕')), "{texts:?}");
         }
     }
 
