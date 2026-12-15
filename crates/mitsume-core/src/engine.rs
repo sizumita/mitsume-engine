@@ -3310,6 +3310,18 @@ mod tests {
     }
 
     #[test]
+    fn a_word_read_in_characters_a_romaji_table_types_is_laid_over_them() {
+        // 𛀆 (変体仮名 い) and 𛀁 typed by the user's own rules, and ！ by the built-in one
+        let engine = user_engine(&[registered("𛀆", "イ", UserKind::Noun), registered("𛀁ろ！", "エロ！", UserKind::Phrase)],
+                                 Scoring::default());
+        let (reading, edges, user) = engine.user_lattice("あ𛀆う𛀁ろ！");
+        assert_eq!(reading, "あ𛀆う𛀁ろ！");
+        let added: Vec<(u16, u16, &str)> = edges.iter().zip(&user).filter(|(_, &u)| u)
+            .map(|(e, _)| (e.start, e.end, e.surface.as_str())).collect();
+        assert_eq!(added, [(1, 2, "イ"), (3, 6, "エロ！")]);
+    }
+
+    #[test]
     fn a_registered_surface_the_dictionary_has_gets_rank_0_only() {
         // 感じ is the dictionary's rank 1 for かんじ (cost 2000): registering it moves it to rank 0, adds no edge
         let engine = user_engine(&[registered("かんじ", "感じ", UserKind::Noun)], NO_BONUS);

@@ -305,7 +305,8 @@ void mitsume_segment_list_free(MitsumeSegmentList *list);
 #define MITSUME_USER_KIND_COUNT 8
 
 typedef struct {
-    char *reading;                      /* hiragana, or the spelling (lower case) of a word typed in Latin letters */
+    char *reading;                      /* as typed, katakana as hiragana (any character a romaji table types: 𛀆, ！),
+                                         * or the spelling (lower case) of a word typed in Latin letters */
     char *surface;
     uint32_t kind;                      /* MITSUME_USER_KIND_* */
     uint32_t count;                     /* how often the user chose the word */
@@ -326,9 +327,9 @@ int32_t mitsume_user_lexicon_load(MitsumeEngine *engine, const char *path);
 /* Writes the engine's words to the file. */
 int32_t mitsume_user_lexicon_save(const MitsumeEngine *engine, const char *path);
 
-/* Registers a word (reading: hiragana or katakana, or a spelling in Latin letters; 1 to 32 characters), replacing one
- * of the same reading and surface, history included (count uses, last_selected as in MitsumeUserEntry; 0 for
- * never). */
+/* Registers a word (reading: as typed, any character but a tab or a line break, or a spelling in Latin letters; 1 to
+ * 32 characters), replacing one of the same reading and surface, history included (count uses, last_selected as in
+ * MitsumeUserEntry; 0 for never). */
 int32_t mitsume_user_lexicon_add(MitsumeEngine *engine, const char *reading, const char *surface, uint32_t kind,
                                  uint32_t count, int64_t last_selected);
 

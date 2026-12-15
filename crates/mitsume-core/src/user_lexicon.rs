@@ -1,7 +1,7 @@
 //! User-registered custom words (nouns, fixed phrases and adjectives), overlaid onto the dictionary lattice without
-//! retraining. An entry is a reading (hiragana, or the spelling of a word typed in Latin letters), a surface, a kind
-//! (a surname, a given name, a place, an organization, a product or work, a common noun, a set phrase, an adjective),
-//! and its history: how often the user chose it and when last.
+//! retraining. An entry is a reading (as typed, katakana as hiragana, or the spelling of a word typed in Latin letters),
+//! a surface, a kind (a surname, a given name, a place, an organization, a product or work, a common noun, a set
+//! phrase, an adjective), and its history: how often the user chose it and when last.
 //!
 //! The engine draws the lexicon over the dictionary lattice (`Engine::user_lattice`): wherever a reading matches, one
 //! edge per entry, shaped like a dictionary edge of rank 0 with the median Mozc cost of its kind (pruner never saw a
@@ -24,6 +24,7 @@
 use std::path::Path;
 
 use rustc_hash::FxHashMap;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::english::Overlay;
 use crate::error::{Error, Result};
@@ -110,7 +111,8 @@ impl Kind {
 /// One registered word.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    /// Hiragana, or a spelling in Latin letters (lower case): see `normalize_reading`.
+    /// As typed, katakana as hiragana (any character a romaji table types: 𛀆 too), or a spelling in Latin letters
+    /// (lower case): see `normalize_reading`.
     pub reading: String,
     pub surface: String,
     pub kind: Kind,
@@ -215,24 +217,32 @@ pub fn bonus(entry: &Entry, scoring: &Scoring, now: u64) -> f32 {
     a + (scoring.b as f64 * (1.0 + entry.count as f64).ln() * decay) as f32
 }
 
-/// The reading as the lexicon keys it: katakana as hiragana, Latin letters in lower case. An error for an empty
-/// reading, one over `MAX_READING_CHARS`, or one with other characters (hiragana, ー, Latin letters and digits are
-/// allowed: a word is read in kana, or typed as its spelling).
+/// The reading as the lexicon keys it: NFC, katakana as hiragana, full-width Latin letters and digits as ASCII, Latin
+/// letters in lower case; every other character as it is, since a romaji table may type any (変体仮名 such as 𛀆, ！,
+/// …). An error for an empty reading, one over `MAX_READING_CHARS`, or one with a tab, a line break or NUL, which the
+/// file and the C API cannot hold.
 pub fn normalize_reading(reading: &str) -> Result<String> {
-    let reading = reading.trim();
-    let count = reading.chars().count();
+    let mut out = String::with_capacity(reading.len());
+    for c in reading.trim().nfc() {
+        if matches!(c, '\t' | '\n' | '\r' | '\0') {
+            return Err(Error::InvalidArgument(format!("the reading {reading:?} has a tab, a line break or NUL")));
+        }
+        out.push(fold_reading_char(c));
+    }
+    let count = out.chars().count();
     if count == 0 || count > MAX_READING_CHARS {
         return Err(Error::InvalidArgument(format!("a reading of {count} characters (1 to {MAX_READING_CHARS})")));
     }
-    let mut out = String::with_capacity(reading.len());
-    for c in reading.chars().map(kata_to_hira) {
-        let ok = ('\u{3041}'..='\u{3096}').contains(&c) || c == 'ー' || c.is_ascii_alphanumeric();
-        if !ok {
-            return Err(Error::InvalidArgument(format!("the reading {reading:?}: {c:?} is not kana or a Latin letter")));
-        }
-        out.push(c.to_ascii_lowercase());
-    }
     Ok(out)
+}
+
+/// A character of a reading as the lexicon keys it (`normalize_reading`). Full-width symbols stay: ！ is typed as ！.
+fn fold_reading_char(c: char) -> char {
+    let c = match kata_to_hira(c) {
+        c @ ('０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ') => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        c => c,
+    };
+    c.to_ascii_lowercase()
 }
 
 fn check_surface(surface: &str) -> Result<()> {
@@ -479,8 +489,18 @@ mod tests {
         assert_eq!(normalize_reading("ミノキシ").unwrap(), "みのきし");
         assert_eq!(normalize_reading(" GitHub ").unwrap(), "github");
         assert_eq!(normalize_reading("らーめん").unwrap(), "らーめん");
+        assert_eq!(normalize_reading("ｉＰｈｏｎｅ１５").unwrap(), "iphone15");
+        // any character a romaji table may type, as it is: 変体仮名, full-width symbols, kanji
+        assert_eq!(normalize_reading("𛀆𛀁").unwrap(), "𛀆𛀁");
+        assert_eq!(normalize_reading("ワ！").unwrap(), "わ！");
+        assert_eq!(normalize_reading("箕岸").unwrap(), "箕岸");
+        assert_eq!(normalize_reading("e-mail").unwrap(), "e-mail");
+        // NFC: が typed as か and a combining ゛ is が
+        assert_eq!(normalize_reading("か\u{3099}").unwrap(), "が");
         assert!(normalize_reading("").is_err());
-        assert!(normalize_reading("箕岸").is_err());
+        assert!(normalize_reading("  ").is_err());
+        assert!(normalize_reading("み\tき").is_err() && normalize_reading("み\nき").is_err());
+        assert!(normalize_reading("み\0き").is_err());
         assert!(normalize_reading(&"あ".repeat(MAX_READING_CHARS + 1)).is_err());
         assert!(check_surface("").is_err() && check_surface("a\tb").is_err() && check_surface("箕岸").is_ok());
     }
