@@ -10,7 +10,9 @@
 //! their reading lengths.
 //!
 //! What a commit teaches (`History::commit`): every committed segment, as an item (reading, surface), except a
-//! one-character segment written as its own hiragana (particles); a run of one-character katakana segments is one
+//! one-character segment written as its own hiragana (particles) and one of the `signs` (すし: 🍣; じょうげ: ↕ too,
+//! which a dictionary has as a word): those the user chooses on the list, and no reading converts to one by itself.
+//! A run of one-character katakana segments is one
 //! item (ウ|サ|ギ is ウサギ); a segment that is a whole number teaches the number's format for the counter after it
 //! (年, 人, つ: the first character of the next segment), not the number itself, and so does a number with one of the
 //! lattice's own counters (日, 人, つ: 24日, ２人, 一つ) for that counter. Committing a spelling halves the
@@ -464,8 +466,7 @@ impl History {
     /// Learned multi-character non-hiragana spellings (proper nouns, fandom compounds, abbreviations) whose
     /// reading matches a span `[start, end)` in `reading` (hiragana). Requires either an explicit user choice
     /// (`chosen > 0`) or repeated confirmation (`count >= 2`) so accidental one-off misconversions are never
-    /// injected as dynamic lattice edges. Never one of the `signs` (🍣 for すし, in a file written before
-    /// `Engine::commit` left them out): the user chooses those on the list, and no reading converts to one by itself.
+    /// injected as dynamic lattice edges. Never one of the `signs`, which the history does not hold (`commit`, `parse`).
     pub fn oov_matches(&self, reading: &str) -> Vec<(u16, u16, &str)> {
         if self.items.is_empty() || self.max_reading < 2 {
             return Vec::new();
@@ -496,7 +497,7 @@ impl History {
                         if item.surface == item.reading {
                             continue;
                         }
-                        if item.surface.chars().all(is_hiragana) || signs::is_sign(&item.surface) {
+                        if item.surface.chars().all(is_hiragana) {
                             continue;
                         }
                         out.push((s as u16, (s + len) as u16, item.surface.as_str()));
@@ -651,8 +652,9 @@ impl History {
     /// inside the reading (gaps are allowed: a segment the history cannot learn, such as an English word, is left
     /// out; a segment with a tab or a line break, which the file cannot hold, is skipped). `registered` says whether
     /// (reading, surface) is one of the user's registered words: those are not
-    /// learned here (the user lexicon records their use) but returned, in order. Committing a spelling halves the
-    /// other spellings of its reading, and a number's format the other formats of its counter.
+    /// learned here (the user lexicon records their use) but returned, in order. A sign (`signs::is_sign_either_way`)
+    /// is not learned either. Committing a spelling halves the other spellings of its reading, and a number's format
+    /// the other formats of its counter.
     pub fn commit(&mut self, reading: &str, segments: &[Committed], now: u64, registered: impl Fn(&str, &str) -> bool)
                   -> Result<Vec<(String, String)>> {
         let reading: Vec<char> = reading.chars().map(kata_to_hira).collect();
@@ -723,6 +725,9 @@ impl History {
             if registered(&unit_reading, &unit.surface) {
                 returned.push((unit_reading, unit.surface.clone()));
                 continue;
+            }
+            if signs::is_sign_either_way(&unit.surface) {
+                continue;   // chosen on the list, never what the reading converts to by itself (すし: 🍣, じょうげ: ↕)
             }
             let context = (context_before(&reading, unit.start), context_after(&reading, unit.end));
             self.learn(unit_reading, &unit.surface, unit.chosen, now, context);
@@ -916,7 +921,7 @@ impl History {
         Self::parse(&text, path)
     }
 
-    /// The same from the file's text (`path` names it in errors).
+    /// The same from the file's text (`path` names it in errors). A sign that an older file has is left out (`commit`).
     pub fn parse(text: &str, path: &Path) -> Result<History> {
         let mut history = History::new();
         for (number, line) in text.lines().enumerate() {
@@ -955,6 +960,9 @@ impl History {
             }
             if left.chars().count() > CONTEXT_CHARS || right.chars().count() > CONTEXT_CHARS {
                 return Err(bad("a context over the characters kept"));
+            }
+            if signs::is_sign_either_way(surface) {
+                continue;   // learned before `commit` left the signs out
             }
             history.items.push(Learned {
                 class: Class::of(surface), reading, surface: surface.to_string(), count, chosen, last,

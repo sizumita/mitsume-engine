@@ -45,7 +45,7 @@ use crate::features::{make_inputs, Inputs, Vocab};
 use crate::history::{self, CharWidth, Committed, History, HistoryScoring};
 use crate::input_history::{self, InputHistory};
 use crate::kbest::{best_through_in, dot, kbest_span, path_score, search, span_values, top_outputs_with_paths, Potentials, Span};
-use crate::lexicon::{kata_to_hira, Edge, Lexicon, KIND_DICT, KIND_PASS, KIND_SUDACHI, NO_RANK};
+use crate::lexicon::{Edge, Lexicon, KIND_DICT, KIND_PASS, KIND_SUDACHI, NO_RANK};
 use crate::prune::{self, PruneConfig, PrunedDag};
 use crate::style::{self, Style};
 use crate::romaji::{hira_to_kata, reading_of, Chunk, RomajiTable};
@@ -1199,30 +1199,16 @@ impl<B: Backend> Engine<B> {
     /// candidate; `Conversion::committed` gives them for a conversion) of `reading` at `now` (seconds since
     /// 1970-01-01T00:00:00Z; None for the clock): the history learns them (`History::commit`), and a segment that is
     /// one of the user's registered words counts as one more use of it instead (`UserLexicon::record_use`). Nothing is
-    /// learned of a sign that is no word for its reading (すし: 🍣), as with `Conversion::committed`.
+    /// learned of a sign, as with `Conversion::committed`: not even one that the dictionary has as a word for its
+    /// reading (じょうげ: ↕), the user's registered words aside.
     pub fn commit(&mut self, reading: &str, segments: &[Committed], now: Option<u64>) -> Result<()> {
         let now = now.unwrap_or_else(|| self.now());
-        let chars: Vec<char> = reading.chars().map(kata_to_hira).collect();
-        let words: Vec<Committed> = segments.iter().filter(|s| !self.is_sign_only(&chars, s)).cloned().collect();
         let user = &self.user;
-        let registered = self.history.commit(reading, &words, now, |r, s| user.written_by(r, s).is_some())?;
+        let registered = self.history.commit(reading, segments, now, |r, s| user.written_by(r, s).is_some())?;
         for (reading, surface) in registered {
             self.user.record_use(&reading, &surface, now);
         }
         Ok(())
-    }
-
-    /// Whether `segment` of `reading` (hiragana) is spelled as one of the `signs` that neither the dictionary (どる: $)
-    /// nor the user has as a word for its reading. False for a span outside the reading, which `History::commit` refuses.
-    fn is_sign_only(&self, reading: &[char], segment: &Committed) -> bool {
-        if !signs::is_sign(&segment.surface) {
-            return false;
-        }
-        let Some(span) = reading.get(segment.start..segment.end) else { return false };
-        let span: String = span.iter().collect();
-        self.user.written_by(&span, &segment.surface).is_none()
-            && !self.lexicon.lattice(&hira_to_kata(&span)).1.iter()
-                .any(|e| e.start == 0 && e.end as usize == segment.end - segment.start && e.surface == segment.surface)
     }
 
     /// The lattice `open` converts over (`user_lattice`) and each edge's bonus from the history alone: for checking.
@@ -4096,15 +4082,42 @@ mod tests {
         let mut engine = engine_over(WITH_SIGNS, EngineConfig::default()).unwrap();
         let (alone, longer) = (engine.convert("", "すし", 5).unwrap(), engine.convert("", "すしたべる", 5).unwrap());
         // as an app commits it, chosen on the list again and again
-        for now in 1..=3 {
-            engine.commit("すしたべる", &[segment(0, 2, "🍣", true), segment(2, 5, "食べる", false)], Some(now)).unwrap();
+        for _ in 0..3 {
+            engine.commit("すしたべる", &[segment(0, 2, "🍣", true), segment(2, 5, "食べる", false)], None).unwrap();
         }
         let learned: Vec<&str> = engine.history().items().iter().map(|i| i.surface.as_str()).collect();
         assert_eq!(learned, ["食べる"], "the history learns nothing of a sign");
-        // and one a file has from before this rule is no word either
-        engine.history_mut().commit("すし", &[segment(0, 2, "🍣", true)], 4, |_, _| false).unwrap();
         assert_eq!(spelled(&engine.convert("", "すし", 5).unwrap()), spelled(&alone));
-        assert_eq!(spelled(&engine.convert("", "すしたべる", 5).unwrap()), spelled(&longer));
+        let now = engine.convert("", "すしたべる", 5).unwrap();
+        assert!(now[0].text == longer[0].text && now.iter().all(|c| !c.text.contains('🍣')));
+    }
+
+    #[test]
+    fn a_sign_the_dictionary_has_is_no_word_the_history_learns_either() {
+        // (Sudachi has ↕ for じょうげ, without the U+FE0F of the table's ↕️)
+        const WITH_A_SIGN_WORD: &[(&str, &[(&str, i32)])] = &[
+            ("じょうげ", &[("上下", 4206), ("↕", 22000)]),
+            ("はみだし", &[("はみ出し", 1000)]),
+            ("てる", &[("てる", 1000)]),
+        ];
+        let mut engine = engine_over(WITH_A_SIGN_WORD, EngineConfig::default()).unwrap();
+        let (alone, longer) = (engine.convert("", "じょうげ", 5).unwrap(), engine.convert("", "じょうげはみだしてる", 5).unwrap());
+        assert_eq!((alone[0].text.as_str(), longer[0].text.as_str()), ("上下", "上下はみ出してる"));
+        for _ in 0..3 {
+            engine.commit("じょうげ", &[segment(0, 4, "↕", true)], None).unwrap();
+            engine.commit("じょうげ", &[segment(0, 4, "↕\u{FE0F}", true)], None).unwrap();
+        }
+        assert!(engine.history().is_empty(), "the history learns nothing of a sign, whichever way it is written");
+        assert_eq!(spelled(&engine.convert("", "じょうげ", 5).unwrap()), spelled(&alone));
+        assert_eq!(spelled(&engine.convert("", "じょうげはみだしてる", 5).unwrap()), spelled(&longer));
+
+        // and one a file has from before this rule is left out when it is read
+        let line = |surface: &str| format!("{surface}\t語\t2\t1\t{}\t^\t$\n", engine.now());
+        let file = format!("{}\nじょうげ\t{}じょうげ\t{}", history::FORMAT, line("↕"), line("上下"));
+        engine.set_history(History::parse(&file, std::path::Path::new("x")).unwrap());
+        let learned: Vec<&str> = engine.history().items().iter().map(|i| i.surface.as_str()).collect();
+        assert_eq!(learned, ["上下"]);
+        assert_eq!(engine.convert("", "じょうげはみだしてる", 5).unwrap()[0].text, "上下はみ出してる");
     }
 
     #[test]

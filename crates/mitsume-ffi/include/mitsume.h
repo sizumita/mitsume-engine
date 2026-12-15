@@ -483,7 +483,8 @@ typedef struct {
 } MitsumeHistoryItemList;
 
 /* The user committed segments (in order, not overlapping, inside the reading; gaps allowed) of reading (hiragana or
- * katakana) at now (seconds since the epoch; 0 for the clock). */
+ * katakana) at now (seconds since the epoch; 0 for the clock). A segment spelled as an emoji or another sign is not
+ * learned, even where a dictionary has it as a word (じょうげ: ↕), unless it is one of the user's registered words. */
 int32_t mitsume_history_commit(MitsumeEngine *engine, const char *reading, const MitsumeCommitSegment *segments,
                                size_t count, int64_t now);
 
@@ -494,7 +495,8 @@ int32_t mitsume_history_commit(MitsumeEngine *engine, const char *reading, const
 int32_t mitsume_conversion_commit(MitsumeEngine *engine, const MitsumeConversion *conversion, int32_t candidate,
                                   int64_t now);
 
-/* Replaces the engine's history with the file's (the TSV mitsume_history_save writes). */
+/* Replaces the engine's history with the file's (the TSV mitsume_history_save writes), but for the signs an older
+ * file has. */
 int32_t mitsume_history_load(MitsumeEngine *engine, const char *path);
 
 /* Writes the engine's history to the file. */

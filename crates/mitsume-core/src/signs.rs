@@ -85,6 +85,13 @@ pub fn is_sign(text: &str) -> bool {
     SIGNS.get_or_init(|| table().iter().flat_map(|(_, signs)| signs.split(' ')).collect()).contains(text)
 }
 
+/// Whether `text` is one of the signs written either way, with its variation selector or without (`plain`): ↕ is ↕️,
+/// as the dictionaries have the one and the table the other.
+pub fn is_sign_either_way(text: &str) -> bool {
+    static PLAIN: OnceLock<FxHashSet<String>> = OnceLock::new();
+    PLAIN.get_or_init(|| table().iter().flat_map(|(_, signs)| signs.split(' ')).map(plain).collect()).contains(&plain(text))
+}
+
 /// The keywords that begin with a text, as it is spelled piece by piece: what is left of the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Keywords {
@@ -174,6 +181,8 @@ mod tests {
         assert_eq!(version("🫩"), Some(Version(16, 0)));
         assert_eq!((version("❤"), version("寿司"), version("→"), version("")), (None, None, None, None));
         assert!(is_sign("🍣") && is_sign("→") && !is_sign("寿司") && !is_sign("❤") && !is_sign(""));
+        assert!(!is_sign("↕") && is_sign("↕\u{FE0F}") && is_sign_either_way("↕") && is_sign_either_way("↕\u{FE0E}"));
+        assert!(is_sign_either_way("❤") && is_sign_either_way("🍣") && !is_sign_either_way("寿司") && !is_sign_either_way(""));
         let until = |newest: Version| signs("顔", newest).count();
         assert_eq!(until(Version::NONE), 0);
         assert!(until(Version(0, 6)) > 0 && until(Version(0, 6)) < until(Version(15, 1)));
