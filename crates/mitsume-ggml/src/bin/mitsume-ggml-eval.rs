@@ -87,6 +87,12 @@ Runtime options:
   --pool K                Number of top candidates to return (default: 5)
   --limit N               Evaluate only the first N items
   --min-len N             Filter items with reading length < N characters
+  --outputs FILE          Write each item's candidates and conversion time as JSON Lines (a first line of
+                          metadata, then one object per item: index, candidates, latency_ms, latency_repeat_ms).
+                          latency_ms is the wall-clock time of the item's first conversion, latency_repeat_ms
+                          of its second
+  --warmup FILE           AJIMEE-format items converted once before anything is timed (use items that are not
+                          in the evaluation set)
   --timing-breakdown      Print per-stage engine timing breakdown to stderr
 
 Ablation options:
@@ -241,12 +247,20 @@ fn main() {
 
     let mut items: Vec<AjimeeItem> =
         serde_json::from_str(&std::fs::read_to_string(&aj_path).expect("read ajimee")).expect("parse ajimee");
+    // each kept item's position in the file, for --outputs
+    let mut indices: Vec<usize> = (0..items.len()).collect();
     if min_len > 0 {
+        indices.retain(|&i| items[i].input.chars().count() >= min_len);
         items.retain(|it| it.input.chars().count() >= min_len);
     }
     if let Some(lim) = limit_items {
         items.truncate(lim);
+        indices.truncate(lim);
     }
+    let outputs_path = arg_val("--outputs");
+    let warmup_items: Vec<AjimeeItem> = arg_val("--warmup")
+        .map(|p| serde_json::from_str(&std::fs::read_to_string(&p).expect("read warmup")).expect("parse warmup"))
+        .unwrap_or_default();
 
     if live_typing {
         let bucket_names = ["1-20", "21-40", "41-60", "61-80", "81-120"];
@@ -422,11 +436,27 @@ fn main() {
     let mut eng_mrg = 0.0f64;
     let mut eng_upp = 0.0f64;
     let mut eng_src = 0.0f64;
+    let mut first_ms: Vec<f64> = Vec::with_capacity(items.len());
+    let mut repeat_ms: Vec<f64> = Vec::with_capacity(items.len());
+    let mut candidate_texts: Vec<Vec<String>> = Vec::with_capacity(items.len());
+
+    for item in &warmup_items {
+        let ctx = item.context_text.as_deref().unwrap_or("");
+        let _ = rt.convert(ctx, &item.input, pool).expect("convert");
+    }
 
     for pass in 0..2 {
         for item in &items {
             let ctx = item.context_text.as_deref().unwrap_or("");
+            let started = Instant::now();
             let (cands, conv) = rt.convert(ctx, &item.input, pool).expect("convert");
+            let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if pass == 0 {
+                first_ms.push(wall_ms);
+                candidate_texts.push(cands.iter().map(|c| c.text.clone()).collect());
+            } else {
+                repeat_ms.push(wall_ms);
+            }
             if pass == 0 {
                 let rlen = item.input.chars().count();
                 total_chars += rlen;
@@ -476,6 +506,30 @@ fn main() {
                 eng_upp += et.pruner_upper.as_secs_f64() * 1000.0;
                 eng_src += et.search.as_secs_f64() * 1000.0;
             }
+        }
+    }
+
+    if let Some(path) = &outputs_path {
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::fs::File::create(path).expect("create --outputs file"));
+        let meta = serde_json::json!({"meta": {
+            "system": rt.model_name,
+            "tool": "mitsume-ggml-eval",
+            "backend": rt.backend_summary(),
+            "k": pool,
+            "warmup_items": warmup_items.len(),
+            "latency": "wall clock of one convert(context, reading, k); latency_ms is each item's first conversion, latency_repeat_ms its second",
+            "arguments": args[1..].to_vec(),
+        }});
+        writeln!(out, "{meta}").expect("write --outputs");
+        for (i, &index) in indices.iter().enumerate() {
+            let line = serde_json::json!({
+                "index": index,
+                "candidates": candidate_texts[i],
+                "latency_ms": first_ms[i],
+                "latency_repeat_ms": repeat_ms[i],
+            });
+            writeln!(out, "{line}").expect("write --outputs");
         }
     }
 
