@@ -60,6 +60,6 @@ pub use pruner_plan::{
     marginals_from_coverage, surface_lengths, surface_word_buckets, EdgeStackPlan, REL_AFTER, REL_BEFORE,
     REL_NEXT_ADJ, REL_OVERLAP, REL_PREV_ADJ, REL_SELF,
 };
-pub use romaji::{RomajiRule, RomajiTable};
+pub use romaji::{Chunk, RomajiRule, RomajiTable};
 pub use style::Style;
 pub use user_lexicon::UserLexicon;

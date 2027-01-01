@@ -12,10 +12,11 @@ use mitsume_core::input_history;
 use mitsume_core::lexicon::Lexicon;
 use mitsume_core::lm_plan::{
     encode_forward_prefix, run_three_tier, ExactForwardPlan, ExactReversePlan, ForwardDagCache, ForwardDagPlan,
-    LmBackend, ReverseDagPlan, ThreeTierConfig,
+    LmBackend, ReverseDagPlan, ThreeTierConfig, ThreeTierOutput,
 };
 use mitsume_core::prefix_window::PrefixWindow;
 use mitsume_core::pruner_plan::{marginals_from_coverage, surface_lengths, surface_word_buckets, EdgeStackPlan};
+use mitsume_core::romaji::Chunk;
 use mitsume_core::style::Style;
 use mitsume_core::user_lexicon;
 
@@ -1026,25 +1027,9 @@ impl GgmlRuntime {
         self.engine.set_history_items(items);
     }
 
-    pub fn convert(&mut self, context: &str, reading: &str, limit: usize) -> Result<(Vec<Candidate>, Conversion), String> {
-        let t_total = Instant::now();
-        let mut conv = self.engine.open(context, reading, limit).map_err(|e| e.to_string())?;
-        let pruner_dur = t_total.elapsed();
-
-        if matches!(self.lm, LmHolder::None) || conv.candidates().is_empty() {
-            let cands = conv.candidates().to_vec();
-            self.last_timing = RuntimeTiming {
-                pruner: pruner_dur,
-                lm_fwd: Duration::ZERO,
-                lm_rev: Duration::ZERO,
-                lm_fuse: Duration::ZERO,
-                total: t_total.elapsed(),
-            };
-            return Ok((cands, conv));
-        }
-
+    fn three_tier_config(&self) -> ThreeTierConfig {
         let tt = ThreeTierConfig::default();
-        let tt_cfg = ThreeTierConfig {
+        ThreeTierConfig {
             rw: self.opts.rw.unwrap_or(tt.rw),
             rc: self.opts.rc.unwrap_or(tt.rc),
             pruner_weight: self.opts.pruner_weight.unwrap_or(tt.pruner_weight),
@@ -1054,18 +1039,51 @@ impl GgmlRuntime {
             exact_pruner_weight: self.opts.exact_pruner_weight,
             finalist_gap: self.opts.finalist_gap,
             max_finalists: 5,
-        };
-        let out = run_three_tier(
+        }
+    }
+
+    /// Runs 3-tier bidirectional CharLM fusion over an opened [`Conversion`] (for example from
+    /// [`Engine::open`] or [`Engine::open_keys`]), mirroring `mitsume_conversion_fuse_three_tier`
+    /// in `mitsume-ffi`.
+    ///
+    /// When no CharLM is loaded (`opts.use_lm == false` or a pruner-only bundle), or when `conv`
+    /// has no candidates, returns `conv.candidates()` unchanged with zero LM timings.
+    pub fn fuse_three_tier(
+        &mut self,
+        conv: &mut Conversion,
+        context: &str,
+        limit: usize,
+    ) -> Result<ThreeTierOutput, String> {
+        if matches!(self.lm, LmHolder::None) || conv.candidates().is_empty() {
+            return Ok(ThreeTierOutput {
+                candidates: conv.candidates().to_vec(),
+                order: None,
+                fwd_time: Duration::ZERO,
+                rev_time: Duration::ZERO,
+                fuse_time: Duration::ZERO,
+            });
+        }
+        run_three_tier(
             &self.engine,
-            &mut conv,
+            conv,
             context,
             limit,
-            tt_cfg,
+            self.three_tier_config(),
             &mut self.lm_cache,
             &mut self.lm,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+    }
 
+    fn finish_convert(
+        &mut self,
+        mut conv: Conversion,
+        context: &str,
+        limit: usize,
+        t_total: Instant,
+        pruner_dur: Duration,
+    ) -> Result<(Vec<Candidate>, Conversion), String> {
+        let out = self.fuse_three_tier(&mut conv, context, limit)?;
         self.last_timing = RuntimeTiming {
             pruner: pruner_dur,
             lm_fwd: out.fwd_time,
@@ -1074,6 +1092,29 @@ impl GgmlRuntime {
             total: t_total.elapsed(),
         };
         Ok((out.candidates, conv))
+    }
+
+    pub fn convert(&mut self, context: &str, reading: &str, limit: usize) -> Result<(Vec<Candidate>, Conversion), String> {
+        let t_total = Instant::now();
+        let conv = self.engine.open(context, reading, limit).map_err(|e| e.to_string())?;
+        let pruner_dur = t_total.elapsed();
+        self.finish_convert(conv, context, limit, t_total, pruner_dur)
+    }
+
+    /// Like [`Self::convert`], but converts typed `keys` and their romaji composition `chunks`
+    /// via [`Engine::open_keys`] before running 3-tier bidirectional CharLM fusion (enabling
+    /// English-word and raw-key candidates when `english.dat` is loaded).
+    pub fn convert_keys(
+        &mut self,
+        context: &str,
+        keys: &str,
+        chunks: &[Chunk],
+        limit: usize,
+    ) -> Result<(Vec<Candidate>, Conversion), String> {
+        let t_total = Instant::now();
+        let conv = self.engine.open_keys(context, keys, chunks, limit).map_err(|e| e.to_string())?;
+        let pruner_dur = t_total.elapsed();
+        self.finish_convert(conv, context, limit, t_total, pruner_dur)
     }
 
     /// Resets the sliding-window prefix promoter (call on commit / cancel / cursor jump).
@@ -1318,5 +1359,31 @@ mod tests {
                 ep_fresh[i]
             );
         }
+    }
+
+    #[test]
+    fn convert_keys_and_fuse_three_tier_match() {
+        let Some(dir) = test_model_dir("mitsume-v1-xsmall").or_else(|| test_model_dir("mitsume-v1-nano")) else {
+            return;
+        };
+        let mut opts = RuntimeOptions::default();
+        opts.device = DeviceMode::Cpu;
+        let mut rt = GgmlRuntime::open(&dir, opts).unwrap();
+        let ctx = "ラーメンを食べるには";
+        let keys = "hashigahitsuyouda.";
+        let chunks = rt.engine.romaji_table().compose(&keys.chars().collect::<Vec<_>>());
+
+        let (cands_read, _) = rt.convert(ctx, "はしがひつようだ。", 5).unwrap();
+        rt.clear_cache();
+        let (cands_keys, _) = rt.convert_keys(ctx, keys, &chunks, 5).unwrap();
+        assert_eq!(cands_read[0].text, "箸が必要だ。");
+        assert_eq!(cands_keys[0].text, cands_read[0].text);
+
+        rt.clear_cache();
+        let mut conv = rt.engine.open_keys(ctx, keys, &chunks, 5).unwrap();
+        let out = rt.fuse_three_tier(&mut conv, ctx, 5).unwrap();
+        assert_eq!(out.candidates, cands_keys);
+
+        assert!(rt.convert_keys(ctx, "hashi", &chunks, 5).is_err());
     }
 }

@@ -65,6 +65,23 @@ fn main() -> Result<(), String> {
 }
 ```
 
+### Converting Romaji Keys & Direct `fuse_three_tier`
+
+When you track romaji composition chunks (for example, to enable English-word and raw-key candidates from `english.dat`), use `convert_keys`:
+
+```rust
+let keys = "github";
+let chunks = rt.engine.romaji_table().compose(&keys.chars().collect::<Vec<_>>());
+let (candidates, _conv) = rt.convert_keys(context, keys, &chunks, 5)?;
+```
+
+If you open a `Conversion` directly via `rt.engine.open_keys(...)` or `rt.engine.open(...)`, run 3-tier CharLM fusion on it with `fuse_three_tier` (mirroring `mitsume_conversion_fuse_three_tier` in `mitsume-ffi`). It returns a `ThreeTierOutput` containing the fused `candidates`, optional `order` index mapping into `conv.candidates()` for segment editing after Tier-3 reranking, and per-stage timings:
+
+```rust
+let mut conv = rt.engine.open_keys(context, keys, &chunks, 5).map_err(|e| e.to_string())?;
+let out = rt.fuse_three_tier(&mut conv, context, 5)?;
+```
+
 ### `RuntimeOptions` Reference
 
 | Field | Type | Default | Description |

@@ -1779,4 +1779,90 @@ mod tests {
         assert_eq!(surf3, "今日");
         assert_eq!(chain3, vec![0]);
     }
+
+    #[test]
+    fn open_keys_fuses_with_run_three_tier() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ZeroLm;
+        impl LmBackend for ZeroLm {
+            fn max_context(&self) -> usize {
+                120
+            }
+            fn rev_max_context(&self) -> usize {
+                0
+            }
+            fn rev_bos(&self) -> i32 {
+                0
+            }
+            fn has_reverse(&self) -> bool {
+                false
+            }
+            fn eval_dag_forward(&mut self, plan: &ForwardDagPlan) -> std::result::Result<Vec<f32>, String> {
+                Ok(vec![0.0; plan.q_rows.len()])
+            }
+            fn eval_dag_reverse(&mut self, _plan: &ReverseDagPlan) -> std::result::Result<Vec<f32>, String> {
+                unreachable!()
+            }
+            fn eval_exact_forward(&mut self, plan: &ExactForwardPlan) -> std::result::Result<Vec<f32>, String> {
+                Ok(vec![0.0; plan.n_cands])
+            }
+            fn eval_exact_reverse(&mut self, _plan: &ExactReversePlan) -> std::result::Result<(Vec<f32>, Vec<f32>), String> {
+                unreachable!()
+            }
+        }
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let entries: &[(&str, &[(&str, i32)])] =
+            &[("かんじ", &[("漢字", 1000), ("感じ", 2000)]), ("の", &[("の", 1000)])];
+        let dictionary = Dictionary::from_bytes(for_tests(entries)).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "mitsume_open_keys_three_tier_{}_{}",
+            std::process::id(),
+            CALLS.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let words = dir.join("english_words.tsv");
+        std::fs::write(&words, "GitHub\t900\ngithub\t100\nPython\t900\n").unwrap();
+        let eng_bytes = crate::english::EnglishLexicon::build(&words, &dictionary).unwrap();
+        let eng_path = dir.join("english.dat");
+        std::fs::write(&eng_path, eng_bytes).unwrap();
+        let english = crate::english::EnglishLexicon::open(&eng_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let chars: Vec<String> = "かんじのぎてゅんお漢字感GitHubPython".chars().map(String::from).collect();
+        let mut engine = Engine::new(Lexicon::new(dictionary), Vocab::from_chars(&chars), FakePruner, EngineConfig::default()).unwrap();
+        engine.set_english(english);
+
+        for (keys, expected) in [("github", "GitHub"), ("pythonno", "Pythonの")] {
+            let chunks = engine.romaji_table().compose(&keys.chars().collect::<Vec<_>>());
+            let mut conv = engine.open_keys("", keys, &chunks, 5).unwrap();
+            let fused = run_three_tier(
+                &engine,
+                &mut conv,
+                "",
+                5,
+                ThreeTierConfig::default(),
+                &mut ForwardDagCache::default(),
+                &mut ZeroLm,
+            )
+            .unwrap();
+            let found = fused
+                .candidates
+                .iter()
+                .find(|c| c.text == expected)
+                .unwrap_or_else(|| panic!("{keys}: expected {expected} in {:?}", fused.candidates));
+            assert!(found.english, "{keys}: expected {expected} to be flagged english");
+            let texts: std::collections::HashSet<&str> = fused.candidates.iter().map(|c| c.text.as_str()).collect();
+            assert_eq!(texts.len(), fused.candidates.len(), "{keys}: duplicate candidate text");
+            for (i, candidate) in fused.candidates.iter().enumerate() {
+                let index = fused.order.as_ref().map_or(i, |order| order[i]);
+                let segments = conv
+                    .candidate_segments(index)
+                    .unwrap_or_else(|e| panic!("{keys}, candidate {i}: {e}"));
+                let spelled: String = segments.iter().map(|s| conv.text(&s.edges)).collect();
+                assert_eq!(spelled, candidate.text, "{keys}, candidate {i}");
+            }
+        }
+    }
 }
