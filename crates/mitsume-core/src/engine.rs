@@ -2047,16 +2047,43 @@ impl<B: Backend> Engine<B> {
         }
 
         let beam = k.max(16).min(64);
+        let dedup_dp = std::env::var_os("MITSUME_NO_DEDUP_DP").is_none();
         let words = conversion.words();
         // Sorted (score, previous DAG edge, previous rank) lists share a single allocation.
         let mut dp: Vec<(f32, i32, i32)> = Vec::with_capacity(d * beam);
         let mut rows = vec![0..0; d];
         let mut alpha = vec![f64::NEG_INFINITY; d];
+        // Interned raw surface prefix IDs per surviving DP state for exact in-search surface deduplication.
+        let mut surf_to_id: FxHashMap<String, u32> = if dedup_dp {
+            FxHashMap::with_capacity_and_hasher(d * 4, Default::default())
+        } else {
+            FxHashMap::default()
+        };
+        let mut id_to_surf: Vec<String> = if dedup_dp { Vec::with_capacity(d * 4) } else { Vec::new() };
+        let mut dp_surf: Vec<u32> = if dedup_dp { Vec::with_capacity(d * beam) } else { Vec::new() };
+        let mut seen_prev: FxHashSet<u32> = FxHashSet::default();
         for &a in &by_start[0] {
             let sc = bos_s[a] + unary[a];
             if sc.is_finite() {
                 rows[a] = dp.len()..dp.len() + 1;
                 dp.push((sc, -1, -1));
+                if dedup_dp {
+                    let ea = dag.edges[a] as usize;
+                    let id = if (conversion.ends[ea] as usize) < n {
+                        let surf = &conversion.surfaces[ea];
+                        if let Some(&existing) = surf_to_id.get(surf.as_str()) {
+                            existing
+                        } else {
+                            let next_id = id_to_surf.len() as u32;
+                            surf_to_id.insert(surf.clone(), next_id);
+                            id_to_surf.push(surf.clone());
+                            next_id
+                        }
+                    } else {
+                        u32::MAX
+                    };
+                    dp_surf.push(id);
+                }
                 alpha[a] = sc as f64;
             }
         }
@@ -2114,9 +2141,51 @@ impl<B: Backend> Engine<B> {
                     }
                 }
                 if !cands_buf.is_empty() {
-                    retain_fused_beam(&mut cands_buf, beam);
-                    rows[b] = dp.len()..dp.len() + cands_buf.len();
-                    dp.extend_from_slice(&cands_buf);
+                    if dedup_dp {
+                        // Exact in-search surface deduplication per trailing edge `b`:
+                        // Two incoming paths ending at `b` produce the same surface string iff
+                        // their prefix strings before `b` are identical. Keeping the highest-scoring
+                        // path per distinct prefix up to `beam` distinct surfaces guarantees the exact
+                        // top-K distinct raw surfaces at EOS under fixed local potentials.
+                        cands_buf.sort_by(|x, y| y.0.total_cmp(&x.0));
+                        seen_prev.clear();
+                        let row_start = dp.len();
+                        let need_intern = (conversion.ends[eb] as usize) < n;
+                        let sb = conversion.surfaces[eb].as_str();
+                        let mut kept = 0usize;
+                        for &(sc, pa, pr) in &cands_buf {
+                            let prev_id = dp_surf[rows[pa as usize].start + pr as usize];
+                            if seen_prev.insert(prev_id) {
+                                dp.push((sc, pa, pr));
+                                let id = if need_intern {
+                                    let prev_str = id_to_surf[prev_id as usize].as_str();
+                                    let mut full = String::with_capacity(prev_str.len() + sb.len());
+                                    full.push_str(prev_str);
+                                    full.push_str(sb);
+                                    if let Some(&existing) = surf_to_id.get(full.as_str()) {
+                                        existing
+                                    } else {
+                                        let next_id = id_to_surf.len() as u32;
+                                        surf_to_id.insert(full.clone(), next_id);
+                                        id_to_surf.push(full);
+                                        next_id
+                                    }
+                                } else {
+                                    u32::MAX
+                                };
+                                dp_surf.push(id);
+                                kept += 1;
+                                if kept == beam {
+                                    break;
+                                }
+                            }
+                        }
+                        rows[b] = row_start..dp.len();
+                    } else {
+                        retain_fused_beam(&mut cands_buf, beam);
+                        rows[b] = dp.len()..dp.len() + cands_buf.len();
+                        dp.extend_from_slice(&cands_buf);
+                    }
                 }
             }
         }
@@ -2804,6 +2873,88 @@ mod tests {
             retain_fused_beam(&mut row, 16);
             assert_eq!(row, &expected[..16]);
         }
+    }
+
+    #[test]
+    fn fused_dag_dp_deduplicates_duplicate_surface_prefixes() {
+        // 5-char prefix "あいうえお" has 2^4 = 16 distinct segmentations all spelling "あいうえお",
+        // plus two full-span alternatives "Ａ" and "A", followed by a shared terminal edge "終".
+        // Naive path-level beam=16 fills all 16 slots at "終" with "あいうえお" and drops "Ａ終"/"A終";
+        // in-search per-edge surface deduplication retains all 3 distinct surfaces.
+        let mut dict_entries: Vec<(&str, Vec<(&str, i32)>)> = Vec::new();
+        let chars = ["あ", "い", "う", "え", "お"];
+        let mut owned_keys: Vec<String> = Vec::new();
+        for s in 0..5 {
+            for t in (s + 1)..=5 {
+                owned_keys.push(chars[s..t].concat());
+            }
+        }
+        for key in &owned_keys {
+            let mut vals = vec![(key.as_str(), 1000)];
+            if key == "あいうえお" {
+                vals.push(("Ａ", 1200));
+                vals.push(("A", 1300));
+            }
+            dict_entries.push((key.as_str(), vals));
+        }
+        dict_entries.push(("か", vec![("終", 1000)]));
+        let borrowed: Vec<(&str, &[(&str, i32)])> =
+            dict_entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        let lexicon = Lexicon::new(Dictionary::from_bytes(for_tests(&borrowed)).unwrap());
+        let vocab_chars: Vec<String> = "あいうえおかＡA終".chars().map(String::from).collect();
+        let mut eng = Engine::new(lexicon, Vocab::from_chars(&vocab_chars), Fake, EngineConfig::default()).unwrap();
+        let mut conv = eng.open("", "あいうえおか", 9).unwrap();
+
+        // Build a pruned DAG containing all 15 substring edges for "あいうえお", "Ａ", "A", and "終".
+        let mut dag_edges: Vec<u32> = Vec::new();
+        for (i, surf) in conv.surfaces.iter().enumerate() {
+            let (s, t) = (conv.starts[i] as usize, conv.ends[i] as usize);
+            if (t <= 5 && (surf.as_str() == chars[s..t].concat() || (s == 0 && t == 5 && (surf == "Ａ" || surf == "A"))))
+                || (s == 5 && t == 6 && surf == "終")
+            {
+                dag_edges.push(i as u32);
+            }
+        }
+        let d = dag_edges.len();
+        assert_eq!(d, 18, "expected 15 substring + 2 alt + 1 terminal edges");
+        conv.pruned_dag = Some(PrunedDag {
+            edges: dag_edges.clone(),
+            marginals: vec![0.5; d],
+            attn_marginals: vec![0.5; d],
+            best_path: Vec::new(),
+            protected_homophones: Vec::new(),
+        });
+        let mut lm_bos = vec![f32::NEG_INFINITY; d];
+        let mut lm_unary = vec![0.0f32; d];
+        let mut lm_eos = vec![f32::NEG_INFINITY; d];
+        let mut trans_from = Vec::new();
+        let mut trans_to = Vec::new();
+        let mut trans_score = Vec::new();
+        for (a, &ea) in dag_edges.iter().enumerate() {
+            let (sa, ta) = (conv.starts[ea as usize], conv.ends[ea as usize]);
+            let surf = conv.surfaces[ea as usize].as_str();
+            if sa == 0 {
+                lm_bos[a] = 0.0;
+            }
+            if surf == "Ａ" {
+                lm_unary[a] = -1.0;
+            } else if surf == "A" {
+                lm_unary[a] = -2.0;
+            }
+            if ta == 6 {
+                lm_eos[a] = 0.0;
+            }
+            for (b, &eb) in dag_edges.iter().enumerate() {
+                if ta == conv.starts[eb as usize] {
+                    trans_from.push(a as u32);
+                    trans_to.push(b as u32);
+                    trans_score.push(if conv.surfaces[eb as usize] == "終" { 1.0 } else { 0.0 });
+                }
+            }
+        }
+        let cands = eng.fuse_dag_lm(&mut conv, &lm_bos, &lm_unary, &lm_eos, &trans_from, &trans_to, &trans_score, 0.0, 9).unwrap();
+        let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["あいうえお終", "Ａ終", "A終"]);
     }
 
     #[test]
